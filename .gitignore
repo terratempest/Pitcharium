@@ -18,3 +18,4 @@ local.properties
 *.key
 *.apk
 *.aab
+__pycache__/

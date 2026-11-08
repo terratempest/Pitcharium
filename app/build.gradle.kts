@@ -5,20 +5,36 @@ plugins {
 
 android {
   namespace = "com.pitcharium"
-  compileSdk { version = release(36) { minorApiLevel = 1 } }
+  compileSdk {
+    version = release(37) {
+      minorApiLevel = 2
+    }
+  }
+  ndkVersion = "30.0.16248370"
 
   defaultConfig {
     applicationId = "com.pitcharium"
-    minSdk = 24
+    minSdk = 26
     targetSdk = 36
     versionCode = 1
     versionName = "0.1.0"
+
+    ndk {
+      abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+    }
+
+    externalNativeBuild {
+      cmake {
+        // Oboe is distributed as a shared-STL prefab package.
+        arguments += "-DANDROID_STL=c++_shared"
+      }
+    }
   }
 
   externalNativeBuild {
     cmake {
       path = file("src/main/cpp/CMakeLists.txt")
-      version = "3.22.1"
+      version = "4.1.2"
     }
   }
 
@@ -27,15 +43,25 @@ android {
       isCrunchPngs = false
       isMinifyEnabled = false
     }
+    // Release-optimized build signed with the debug key, for on-device profiling.
+    // Keeps the test-tone intent extra; not for distribution.
+    create("profile") {
+      initWith(getByName("release"))
+      signingConfig = signingConfigs.getByName("debug")
+      isProfileable = true
+      matchingFallbacks += "release"
+    }
   }
 
   compileOptions {
-    sourceCompatibility = JavaVersion.VERSION_11
-    targetCompatibility = JavaVersion.VERSION_11
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
   }
 
   buildFeatures {
     compose = true
+    prefab = true
+    buildConfig = true
   }
 }
 
@@ -52,4 +78,5 @@ dependencies {
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
+  implementation(libs.oboe)
 }
