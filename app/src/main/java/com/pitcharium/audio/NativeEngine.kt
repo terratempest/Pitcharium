@@ -4,7 +4,7 @@ import android.view.Surface
 
 /**
  * Kotlin side of the native engine (libpitcharium.so). Capture, analysis and the spectrogram all
- * run in C++. These calls are control-rate, except the two getters read once per display frame.
+ * run in C++. These calls are control-rate, except [waitForReadout], which returns once per changed result.
  */
 object NativeEngine {
     /** Layout of the array filled by [getReadout]. */
@@ -17,8 +17,10 @@ object NativeEngine {
     const val READOUT_RENDER_FPS = 5
     const val READOUT_RENDER_MS = 6
 
-    /** Rows in one spectrogram column: 32 per semitone over one octave. */
-    const val COLUMN_SIZE = 384
+    /** What the native surface shows; see [setViewMode]. */
+    const val VIEW_SPECTROGRAM = 0
+    const val VIEW_RADIAL = 1
+    const val VIEW_NONE = 2
 
     init {
         System.loadLibrary("pitcharium")
@@ -31,8 +33,8 @@ object NativeEngine {
 
     external fun surfaceResized()
 
-    /** Pauses drawing while another screen covers the spectrogram; analysis continues. */
-    external fun setSpectrogramVisible(visible: Boolean)
+    /** Selects the native view. Analysis continues in every mode. [density] is pixels per dp. */
+    external fun setViewMode(mode: Int, density: Float)
 
     /** Starts or stops microphone capture. */
     external fun setCaptureActive(active: Boolean)
@@ -49,11 +51,13 @@ object NativeEngine {
         calibrationHz: Float,
     )
 
-    /** Fills [out] ([READOUT_SIZE] values) with the current tracker readout and render stats. */
-    external fun getReadout(out: FloatArray)
+    /**
+     * Blocks until the tracker readout or render stats change, then fills [out] ([READOUT_SIZE]
+     * values). Returns false on timeout or after [cancelReadoutWait]. One waiter at a time.
+     */
+    external fun waitForReadout(out: FloatArray, timeoutMs: Int): Boolean
 
-    /** Fills [out] ([COLUMN_SIZE] values, 0..1) with the newest spectrogram column. */
-    external fun getLatestColumn(out: FloatArray)
+    external fun cancelReadoutWait()
 
     fun apply(settings: AudioSettings) = setSettings(
         settings.windowType,

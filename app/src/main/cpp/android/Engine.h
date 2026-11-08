@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -22,11 +23,14 @@
 #include "Geometry.h"
 #include "MicInput.h"
 #include "NoteTracker.h"
+#include "RadialScene.h"
 #include "SpectrogramHistory.h"
 #include "VulkanRenderer.h"
 #include "WorkerPool.h"
 
 namespace pm {
+
+enum class ViewMode { Spectrogram = 0, Radial = 1, None = 2 };
 
 // What the Compose screens read at display rate.
 struct EngineReadout {
@@ -37,6 +41,8 @@ struct EngineReadout {
     float signalDb = -120.0f;  // 10*log10 of the analysis frame energy
     float renderFps = 0.0f;    // last 5 s window
     float renderMs = 0.0f;     // render-thread CPU per frame
+
+    bool operator==(const EngineReadout&) const = default;
 };
 
 class Engine final : public MicConsumer {
@@ -46,8 +52,8 @@ public:
 
     void setSurface(ANativeWindow* window);  // nullptr when the surface is destroyed
     void onSurfaceResized();
-    // Pauses drawing while another screen covers the spectrogram; analysis continues.
-    void setSpectrogramVisible(bool visible);
+    // Which view the surface shows; analysis continues in every mode. `density` is pixels per dp.
+    void setViewMode(ViewMode mode, float density);
     void setSettings(const AnalysisSettings& settings);
     void setCaptureActive(bool active);
     // Debug builds only: mixes a sine of this frequency into the mic signal (0 = off).
@@ -55,9 +61,10 @@ public:
 
     void onMicSamples(const float* samples, int count) override;
 
-    EngineReadout readout() const;
-    // Copies the newest spectrogram column (kPitchClassBins values, 0..1).
-    void copyLatestColumn(float* out) const;
+    // Blocks until the readout changes or `timeoutMs` passes. Returns false if there is nothing
+    // new. One waiter at a time.
+    bool waitForReadout(EngineReadout& out, int timeoutMs);
+    void cancelReadoutWait();
 
 private:
     void rebuildAnalysisLocked();
@@ -65,7 +72,8 @@ private:
     void stopRenderThread();
     void renderLoop();
     void wake();
-    void buildScene(int width, int height, GeometryBatch& batch, SpectrogramPlacement& placement);
+    void buildScene(ViewMode mode, bool inTune, int width, int height, GeometryBatch& batch,
+                    SpectrogramPlacement& placement);
 
     // Analysis state. The audio thread touches framer_/pool_ only while the mic runs;
     // they are replaced only with the mic stopped.
@@ -78,7 +86,8 @@ private:
 
     MicInput mic_;
     std::atomic<float> testToneHz_{0.0f};
-    std::atomic<bool> spectrogramVisible_{true};
+    std::atomic<ViewMode> viewMode_{ViewMode::Spectrogram};
+    std::atomic<float> density_{1.0f};
     double testTonePhase_ = 0.0;  // audio thread only
     std::vector<float> toneBuffer_ = std::vector<float>(8192);  // audio thread only
     std::mutex controlMutex_;  // serializes UI-thread control calls
@@ -93,11 +102,16 @@ private:
     bool resizePending_ = false;
     ANativeWindow* window_ = nullptr;
     GeometryBatch scratchBatch_;
+    RadialScene radial_;                                // render thread only
+    std::array<float, kPitchClassBins> latestColumn_{};  // render thread only
 
     // Written by the render thread, read by the UI. Held only for a copy, never while drawing.
     mutable std::mutex readoutMutex_;
     EngineReadout readout_;
-    std::array<float, kPitchClassBins> latestColumn_{};
+    std::condition_variable readoutChanged_;
+    uint64_t readoutSequence_ = 0;
+    uint64_t readoutSeen_ = 0;
+    bool readoutCancelled_ = false;
 };
 
 }  // namespace pm

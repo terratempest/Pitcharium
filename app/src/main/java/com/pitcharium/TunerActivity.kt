@@ -46,7 +46,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pitcharium.audio.AudioSettings
 import com.pitcharium.audio.NativeEngine
 import com.pitcharium.ui.theme.PitchariumTheme
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -108,7 +107,6 @@ private fun PitchariumRoot(
     val a4Reference by viewModel.a4Reference.collectAsStateWithLifecycle()
     val detectedNote by viewModel.detectedNote.collectAsStateWithLifecycle()
     val centsDeviation by viewModel.centsDeviation.collectAsStateWithLifecycle()
-    val signalDb by viewModel.signalDb.collectAsStateWithLifecycle()
     val detectedFrequency by viewModel.detectedFrequency.collectAsStateWithLifecycle()
     val detectedOctave by viewModel.detectedOctave.collectAsStateWithLifecycle()
 
@@ -136,12 +134,6 @@ private fun PitchariumRoot(
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
-
-    LaunchedEffect(isRecording) {
-        while (isActive && isRecording) {
-            withFrameNanos { viewModel.pollReadout() }
-        }
-    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -184,14 +176,19 @@ private fun PitchariumRoot(
                         )
                     }
             ) {
-                SpectrogramVisualizer(visible = currentScreen == TunerScreenMode.SPECTROGRAM)
+                NativeViewSurface(
+                    viewMode = when (currentScreen) {
+                        TunerScreenMode.SPECTROGRAM -> NativeEngine.VIEW_SPECTROGRAM
+                        TunerScreenMode.RADIAL -> NativeEngine.VIEW_RADIAL
+                        TunerScreenMode.INSTRUMENT -> NativeEngine.VIEW_NONE
+                    }
+                )
 
                 when (currentScreen) {
                     TunerScreenMode.SPECTROGRAM -> Unit
 
                     TunerScreenMode.RADIAL -> RadialVisualizer(
                         viewModel = viewModel,
-                        isRecording = isRecording,
                         detectedNote = detectedNote,
                         centsDeviation = centsDeviation,
                         detectedOctave = detectedOctave
@@ -200,9 +197,7 @@ private fun PitchariumRoot(
                     TunerScreenMode.INSTRUMENT -> InstrumentTuningScreen(
                         viewModel = viewModel,
                         detectedFrequency = detectedFrequency,
-                        signalDb = signalDb,
-                        a4Reference = a4Reference,
-                        isRecording = isRecording
+                        a4Reference = a4Reference
                     )
                 }
 

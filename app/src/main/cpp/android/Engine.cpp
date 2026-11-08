@@ -111,14 +111,27 @@ void Engine::setSurface(ANativeWindow* window) {
     startRenderThread();  // with no window it only collects results
 }
 
-EngineReadout Engine::readout() const {
-    std::lock_guard<std::mutex> lock(readoutMutex_);
-    return readout_;
+bool Engine::waitForReadout(EngineReadout& out, int timeoutMs) {
+    std::unique_lock<std::mutex> lock(readoutMutex_);
+    readoutChanged_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this] {
+        return readoutCancelled_ || readoutSequence_ != readoutSeen_;
+    });
+    if (readoutCancelled_) {
+        readoutCancelled_ = false;
+        return false;
+    }
+    if (readoutSequence_ == readoutSeen_) return false;
+    readoutSeen_ = readoutSequence_;
+    out = readout_;
+    return true;
 }
 
-void Engine::copyLatestColumn(float* out) const {
-    std::lock_guard<std::mutex> lock(readoutMutex_);
-    std::memcpy(out, latestColumn_.data(), sizeof(float) * latestColumn_.size());
+void Engine::cancelReadoutWait() {
+    {
+        std::lock_guard<std::mutex> lock(readoutMutex_);
+        readoutCancelled_ = true;
+    }
+    readoutChanged_.notify_all();
 }
 
 void Engine::onSurfaceResized() {
@@ -130,8 +143,9 @@ void Engine::onSurfaceResized() {
     wakeCv_.notify_one();
 }
 
-void Engine::setSpectrogramVisible(bool visible) {
-    spectrogramVisible_.store(visible);
+void Engine::setViewMode(ViewMode mode, float density) {
+    density_.store(density);
+    viewMode_.store(mode);
     wake();
 }
 
@@ -167,6 +181,7 @@ void Engine::renderLoop() {
     float energy = 0.0f;
     float statsFps = 0.0f;
     float statsMs = 0.0f;
+    ViewMode lastMode = ViewMode::None;
     Clock::time_point lastFrame = Clock::now();
     // Render statistics, logged every 5 s (tag PitchariumPerf).
     Clock::time_point statsStart = lastFrame;
@@ -181,7 +196,7 @@ void Engine::renderLoop() {
             if (!animating) {
                 wakeCv_.wait_for(lock, std::chrono::milliseconds(500),
                                  [this] { return wakePending_ || !renderRunning_; });
-            } else if (window_ == nullptr || !spectrogramVisible_.load()) {
+            } else if (window_ == nullptr || viewMode_.load() == ViewMode::None) {
                 // No swapchain to pace this loop: limit display smoothing to about 60 Hz.
                 wakeCv_.wait_for(lock, std::chrono::milliseconds(16),
                                  [this] { return wakePending_ || !renderRunning_; });
@@ -196,7 +211,10 @@ void Engine::renderLoop() {
         }
         if (!woken && !animating) continue;  // nothing changed: draw nothing (battery)
 
-        const bool drawing = window_ != nullptr && spectrogramVisible_.load();
+        const ViewMode mode = viewMode_.load();
+        if (mode != lastMode) radial_.reset();
+        lastMode = mode;
+        const bool drawing = window_ != nullptr && mode != ViewMode::None;
         if (drawing && !renderer.isReady() && !renderer.init(window_)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             wake();
@@ -218,25 +236,38 @@ void Engine::renderLoop() {
                                               : result.pitchClassProfileDimmed.data();
                 history_.pushColumn(column);
                 energy = result.energy;
-                std::lock_guard<std::mutex> readoutLock(readoutMutex_);
                 std::memcpy(latestColumn_.data(), column, sizeof(float) * latestColumn_.size());
             });
             animating = tracker_->updateDisplay(dtMs);
+            if (drawing && mode == ViewMode::Radial &&
+                radial_.update(latestColumn_.data(), dtMs * 0.001f)) {
+                animating = true;
+            }
             const TrackerDisplay display = tracker_->display();
+            EngineReadout readout;
+            readout.hasNote = display.hasNote;
+            readout.midiNote = display.midiNote;
+            readout.cents = display.cents;
+            readout.frequencyHz = display.frequencyHz;
+            readout.signalDb = energy > 1e-12f ? 10.0f * std::log10(energy) : -120.0f;
+            readout.renderFps = statsFps;
+            readout.renderMs = statsMs;
+            bool readoutChanged = false;
             {
                 std::lock_guard<std::mutex> readoutLock(readoutMutex_);
-                readout_.hasNote = display.hasNote;
-                readout_.midiNote = display.midiNote;
-                readout_.cents = display.cents;
-                readout_.frequencyHz = display.frequencyHz;
-                readout_.signalDb = energy > 1e-12f ? 10.0f * std::log10(energy) : -120.0f;
-                readout_.renderFps = statsFps;
-                readout_.renderMs = statsMs;
+                if (!(readout == readout_)) {
+                    readout_ = readout;
+                    ++readoutSequence_;
+                    readoutChanged = true;
+                }
             }
+            if (readoutChanged) readoutChanged_.notify_all();
             if (drawing) {
                 scratchBatch_.clear();
                 SpectrogramPlacement placement{};
-                buildScene(renderer.width(), renderer.height(), scratchBatch_, placement);
+                const bool inTune = display.hasNote && std::fabs(display.cents) < 5.0f;
+                buildScene(mode, inTune, renderer.width(), renderer.height(), scratchBatch_,
+                           placement);
                 if (!renderer.drawFrame(history_, placement, scratchBatch_)) {
                     renderer.shutdown();  // surface lost; re-init next pass
                     wake();
@@ -261,8 +292,14 @@ void Engine::renderLoop() {
     renderer.shutdown();
 }
 
-void Engine::buildScene(int width, int height, GeometryBatch& batch,
+void Engine::buildScene(ViewMode mode, bool inTune, int width, int height, GeometryBatch& batch,
                         SpectrogramPlacement& placement) {
+    if (mode == ViewMode::Radial) {
+        placement.visible = false;
+        radial_.build(batch, static_cast<float>(width), static_cast<float>(height),
+                      density_.load(), inTune);
+        return;
+    }
     // The note readout is drawn by the Compose panel, so the spectrogram fills the surface.
     placement.x0 = 0;
     placement.y0 = 0;

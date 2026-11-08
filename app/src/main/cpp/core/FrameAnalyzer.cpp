@@ -1,6 +1,9 @@
 #include "FrameAnalyzer.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
 #include <cmath>
 
 namespace pm {
@@ -264,9 +267,25 @@ void FrameAnalyzer::harmonicMinima(const std::vector<float>& in, std::vector<flo
     // Computed harmonic by harmonic: row k holds w_k for every bin (0 where harmonic k does
     // not apply, i.e. k >= Nf[i]). Because the input is non-negative, rows that do not apply
     // contribute min(0, .) = 0 and the r = N-1 term is min(w, 0) = 0, so running every r over
-    // every bin gives exactly the original's sum. Per bin, the summation order is unchanged.
+    // every bin gives exactly the original's sum.
+    //
+    // Most of a frame is empty above the background, so each row also records which blocks of
+    // bins can be non-zero. Skipped work only ever adds zero or takes min(0, .), and the
+    // summation order per bin is unchanged, so the result is bit-for-bit the same.
+    constexpr int kBlockBins = 64;
+    constexpr int kBlocks = kPitchBins / kBlockBins;
     const DetectorTables& t = *tables_;
     const float* x = in.data();
+
+    uint64_t inputBlocks = 0;
+    for (int b = 0; b < kBlocks; ++b) {
+        const float* block = x + b * kBlockBins;
+        float total = 0.0f;
+        for (int i = 0; i < kBlockBins; ++i) total += block[i];
+        if (total > 0.0f) inputBlocks |= uint64_t{1} << b;
+    }
+
+    std::array<uint64_t, kHarmonicCount> rowBlocks{};
     for (int k = 0; k < kHarmonicCount; ++k) {
         float* row = harmonicRows_.data() + static_cast<size_t>(k) * kPitchBins;
         const int index = t.harmonicOffsetIndex[static_cast<size_t>(k)];
@@ -276,20 +295,35 @@ void FrameAnalyzer::harmonicMinima(const std::vector<float>& in, std::vector<flo
         const float* base = x + index;
         for (int i = 0; i < limit; ++i) row[i] = weight * (base[i] + frac * (base[i + 1] - base[i]));
         for (int i = std::max(limit, 0); i < kPitchBins; ++i) row[i] = 0.0f;
+        // A block of this row reads input bins that span at most two input blocks.
+        const int shift = index / kBlockBins;
+        rowBlocks[static_cast<size_t>(k)] = (inputBlocks >> shift) | (inputBlocks >> (shift + 1));
     }
+
     float* minima = minimaRow_.data();
     float* later = laterRow_.data();
     std::fill(minimaRow_.begin(), minimaRow_.end(), 0.0f);
     for (int r = 0; r + 1 < kHarmonicCount; ++r) {
         const auto& partners = t.coprimeLater[static_cast<size_t>(r)];
         if (partners.empty()) continue;
-        std::fill(laterRow_.begin(), laterRow_.end(), 0.0f);
-        for (int j : partners) {
-            const float* row = harmonicRows_.data() + static_cast<size_t>(j) * kPitchBins;
-            for (int i = 0; i < kPitchBins; ++i) later[i] += row[i];
-        }
         const float* own = harmonicRows_.data() + static_cast<size_t>(r) * kPitchBins;
-        for (int i = 0; i < kPitchBins; ++i) minima[i] += std::min(own[i], later[i]);
+        for (uint64_t pending = rowBlocks[static_cast<size_t>(r)]; pending != 0;
+             pending &= pending - 1) {
+            const int first = std::countr_zero(pending) * kBlockBins;
+            const uint64_t bit = pending & (~pending + 1);
+            std::fill(later + first, later + first + kBlockBins, 0.0f);
+            bool any = false;
+            for (int j : partners) {
+                if ((rowBlocks[static_cast<size_t>(j)] & bit) == 0) continue;
+                any = true;
+                const float* row = harmonicRows_.data() + static_cast<size_t>(j) * kPitchBins;
+                for (int i = first; i < first + kBlockBins; ++i) later[i] += row[i];
+            }
+            if (!any) continue;
+            for (int i = first; i < first + kBlockBins; ++i) {
+                minima[i] += std::min(own[i], later[i]);
+            }
+        }
     }
     for (int i = 0; i < kPitchBins; ++i) out[static_cast<size_t>(i)] = x[i] + 64.0f * minima[i];
 }

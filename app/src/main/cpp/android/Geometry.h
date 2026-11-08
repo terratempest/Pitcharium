@@ -15,6 +15,11 @@ struct GeometryVertex {
     float r, g, b, a;
 };
 
+struct GeometryPoint {
+    float x, y;
+    Color color;
+};
+
 class GeometryBatch {
 public:
     void clear() { vertices_.clear(); }
@@ -24,6 +29,17 @@ public:
         vertices_.push_back({x0, y0, c.r, c.g, c.b, c.a});
         vertices_.push_back({x1, y1, c.r, c.g, c.b, c.a});
         vertices_.push_back({x2, y2, c.r, c.g, c.b, c.a});
+    }
+
+    // A quad whose corners a-b-c-d go around its edge, with colours blended between them.
+    void addQuad(const GeometryPoint& a, const GeometryPoint& b, const GeometryPoint& c,
+                 const GeometryPoint& d) {
+        addCorner(a);
+        addCorner(b);
+        addCorner(c);
+        addCorner(a);
+        addCorner(c);
+        addCorner(d);
     }
 
     void addRect(float x0, float y0, float x1, float y1, Color c) {
@@ -54,6 +70,10 @@ public:
     }
 
 private:
+    void addCorner(const GeometryPoint& p) {
+        vertices_.push_back({p.x, p.y, p.color.r, p.color.g, p.color.b, p.color.a});
+    }
+
     std::vector<GeometryVertex> vertices_;
 };
 

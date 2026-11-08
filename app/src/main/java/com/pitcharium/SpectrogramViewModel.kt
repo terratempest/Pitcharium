@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.log2
 import kotlin.math.pow
+import kotlin.concurrent.thread
 import kotlin.math.round
 
 /** Shell state for the screens. Capture and analysis live in the native engine. */
@@ -52,12 +53,10 @@ class SpectrogramViewModel(application: Application) : AndroidViewModel(applicat
     private val _renderMs = MutableStateFlow(0f)
     val renderMs: StateFlow<Float> = _renderMs.asStateFlow()
 
-    /** Newest spectrogram column; refresh it with [pollLatestColumn]. */
-    val latestColumn = FloatArray(NativeEngine.COLUMN_SIZE)
-
     val noteNames = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
-    private val readout = FloatArray(NativeEngine.READOUT_SIZE)
+    private var readoutThread: Thread? = null
+    @Volatile private var readoutRunning = false
     private var captureWanted = true
     private var inForeground = false
 
@@ -98,9 +97,26 @@ class SpectrogramViewModel(application: Application) : AndroidViewModel(applicat
         NativeEngine.apply(settings)
     }
 
-    fun pollReadout() {
-        if (!_isRecording.value) return // a last frame can run after capture stops
-        NativeEngine.getReadout(readout)
+    private fun startReadoutThread() {
+        if (readoutThread != null) return
+        readoutRunning = true
+        readoutThread = thread(name = "PitchariumReadout", isDaemon = true) {
+            val readout = FloatArray(NativeEngine.READOUT_SIZE)
+            while (readoutRunning) {
+                if (NativeEngine.waitForReadout(readout, READOUT_WAIT_MS)) applyReadout(readout)
+            }
+        }
+    }
+
+    private fun stopReadoutThread() {
+        val running = readoutThread ?: return
+        readoutRunning = false
+        NativeEngine.cancelReadoutWait()
+        running.join()
+        readoutThread = null
+    }
+
+    private fun applyReadout(readout: FloatArray) {
         _signalDb.value = readout[NativeEngine.READOUT_SIGNAL_DB]
         _renderFps.value = readout[NativeEngine.READOUT_RENDER_FPS]
         _renderMs.value = readout[NativeEngine.READOUT_RENDER_MS]
@@ -115,15 +131,14 @@ class SpectrogramViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun pollLatestColumn() {
-        NativeEngine.getLatestColumn(latestColumn)
-    }
-
     private fun syncCapture() {
         val active = captureWanted && _permissionGranted.value && inForeground
         NativeEngine.setCaptureActive(active)
         _isRecording.value = active
-        if (!active) {
+        if (active) {
+            startReadoutThread()
+        } else {
+            stopReadoutThread()
             clearDetection()
             _signalDb.value = -120f
         }
@@ -138,10 +153,13 @@ class SpectrogramViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         super.onCleared()
+        stopReadoutThread()
         NativeEngine.setCaptureActive(false)
     }
 
     private companion object {
+        const val READOUT_WAIT_MS = 250
+
         /** The A4 implied by the calibration note, equal temperament (orig 0xD5630). */
         fun a4ReferenceHz(settings: AudioSettings): Float {
             val pitchClass = Math.floorMod(settings.calibrationPitchClass, 12)

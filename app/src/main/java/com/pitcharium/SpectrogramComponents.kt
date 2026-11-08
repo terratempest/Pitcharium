@@ -3,11 +3,11 @@ package com.pitcharium
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.viewinterop.AndroidView
 import com.pitcharium.audio.AudioSettings
 import com.pitcharium.audio.NativeEngine
 import java.util.Locale
-import kotlin.math.floor
 import kotlin.math.roundToInt
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
@@ -36,12 +36,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.isActive
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.toArgb
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.exp
 import kotlin.math.sin
 
 // Custom Palette for Elegant Dark design theme
@@ -58,38 +55,14 @@ val LabGridDashed = Color(0x0DFFFFFF) // White/5 border equivalent
 val LabTextPrimary = Color(0xFFE2E2E6) // Bright text for dark theme
 val LabTextSecondary = Color(0xFF8E9299) // Soft muted labels
 
-private fun hsvColor(hue: Float, saturation: Float, value: Float): FloatArray {
-    fun channel(n: Float): Float {
-        val k = (n + hue * 6f) % 6f
-        return value - value * saturation * minOf(k, 4f - k).coerceIn(0f, 1f)
-    }
-    return floatArrayOf(channel(5f), channel(3f), channel(1f))
-}
-
-/** One colour per spectrogram row, the same palette the Vulkan spectrogram shader uses. */
-private val fullPaletteColors: List<Color> by lazy {
-    fun entry(index: Int) = hsvColor(((index + 3) % 12) / 12f, 0.7f, 1f)
-    List(NativeEngine.COLUMN_SIZE) { row ->
-        val phase = (row / 32f - 0.5f + 12f) % 12f
-        val base = floor(phase).toInt()
-        val fraction = phase - base
-        val low = entry(base)
-        val high = entry((base + 1) % 12)
-        Color(
-            red = low[0] + fraction * (high[0] - low[0]),
-            green = low[1] + fraction * (high[1] - low[1]),
-            blue = low[2] + fraction * (high[2] - low[2]),
-        )
-    }
-}
-
 /**
- * The SurfaceView the native Vulkan renderer draws the Pitch Spectrogram into. It stays composed
- * under the other screens, because Android did not recreate its surface after it was removed or
- * hidden. While another screen covers it, native drawing is paused.
+ * The SurfaceView the native Vulkan renderer draws into. It stays composed under every screen,
+ * because Android did not recreate its surface after it was removed or hidden. [viewMode] is one
+ * of the NativeEngine.VIEW_ constants.
  */
 @Composable
-fun SpectrogramVisualizer(visible: Boolean, modifier: Modifier = Modifier) {
+fun NativeViewSurface(viewMode: Int, modifier: Modifier = Modifier) {
+    val density = LocalDensity.current.density
     AndroidView(
         modifier = modifier.fillMaxSize(),
         factory = { context ->
@@ -111,172 +84,34 @@ fun SpectrogramVisualizer(visible: Boolean, modifier: Modifier = Modifier) {
                 })
             }
         },
-        update = { NativeEngine.setSpectrogramVisible(visible) },
+        update = { NativeEngine.setViewMode(viewMode, density) },
     )
 }
 
-internal fun smoothRadialBrightness(current: Float, target: Float, deltaSeconds: Float): Float {
-    val difference = target - current
-    val responseSeconds = when {
-        abs(difference) > 0.35f -> 0.035f
-        difference >= 0f -> 0.05f
-        else -> 0.11f
-    }
-    val amount = 1f - exp(-deltaSeconds / responseSeconds)
-    return current + difference * amount
-}
-
+/**
+ * The note names and readout over the Radial ring, which the native renderer draws underneath.
+ * Nothing here runs per frame: it redraws only when the displayed values change.
+ */
 @Composable
 fun RadialVisualizer(
     viewModel: SpectrogramViewModel,
-    isRecording: Boolean,
     detectedNote: String,
     centsDeviation: Float,
     detectedOctave: Int,
     modifier: Modifier = Modifier
 ) {
-    val column = viewModel.latestColumn
-    var redraw by remember { mutableIntStateOf(0) }
-    val displayedBrightness = remember { FloatArray(NativeEngine.COLUMN_SIZE) }
-
-    LaunchedEffect(isRecording) {
-        var lastFrameNanos = 0L
-        var initialized = false
-        while (isActive && isRecording) {
-            withFrameNanos { frameNanos ->
-                viewModel.pollLatestColumn()
-                val deltaSeconds = if (lastFrameNanos == 0L) 0f else {
-                    ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceAtMost(0.05f)
-                }
-                lastFrameNanos = frameNanos
-
-                for (i in displayedBrightness.indices) {
-                    val target = column[(i - 1 + column.size) % column.size] * 0.25f +
-                        column[i] * 0.5f +
-                        column[(i + 1) % column.size] * 0.25f
-                    displayedBrightness[i] = if (initialized) {
-                        smoothRadialBrightness(displayedBrightness[i], target, deltaSeconds)
-                    } else {
-                        target
-                    }
-                }
-                initialized = true
-                redraw++
-            }
-        }
-        redraw++
-    }
-
     Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(LabSurface),
+        modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
-        val reusablePath = remember { Path() }
-
         Canvas(
             modifier = Modifier.fillMaxSize()
         ) {
-            redraw // Trigger recomposition redraw on frame update
-
             val cx = size.width / 2f
             val cy = size.height / 2f
             val minDim = minOf(size.width, size.height)
             val innerRadius = minDim * 0.22f
             val maxLineLength = minDim * 0.12f
-
-            val N = displayedBrightness.size
-
-            // Generate loop points on outer boundary with a minimum 10% extension
-            val points = Array(N) { i ->
-                val brightness = displayedBrightness[i]
-                val radius = innerRadius + maxLineLength * (0.10f + brightness * 0.90f)
-                val angleRad = (i * 2 * Math.PI / N - Math.PI / 2).toFloat()
-                Offset(cx + radius * cos(angleRad), cy + radius * sin(angleRad))
-            }
-
-            // Interpolate a smooth curve through the points
-            reusablePath.reset()
-            reusablePath.moveTo(points[0].x, points[0].y)
-            for (i in 0 until N) {
-                val p1 = points[i]
-                val p2 = points[(i + 1) % N]
-                val p0 = points[(i - 1 + N) % N]
-                val p3 = points[(i + 2) % N]
-
-                // Catmull-Rom spline to cubic Bezier curve conversion
-                val cp1X = p1.x + (p2.x - p0.x) * 0.15f
-                val cp1Y = p1.y + (p2.y - p0.y) * 0.15f
-                val cp2X = p2.x - (p3.x - p1.x) * 0.15f
-                val cp2Y = p2.y - (p3.y - p1.y) * 0.15f
-
-                reusablePath.cubicTo(cp1X, cp1Y, cp2X, cp2Y, p2.x, p2.y)
-            }
-            reusablePath.close()
-
-            // Shift colors by 96 bins (90 degrees) to align with starting top offset (-PI/2)
-            val colors = List(N) { i ->
-                fullPaletteColors[(i + 96) % N]
-            }
-            val sweepBrush = Brush.sweepGradient(colors = colors, center = Offset(cx, cy))
-
-            // Draw area under the curve (towards the circle)
-            drawPath(
-                path = reusablePath,
-                brush = sweepBrush
-            )
-
-            // Draw subtle spoke reference lines for each of the 12 semitones
-            for (s in 0 until 12) {
-                val bin = 16 + s * 32
-                val angleRad = (bin * 2 * Math.PI / N - Math.PI / 2).toFloat()
-                val startX = cx + innerRadius * cos(angleRad)
-                val startY = cy + innerRadius * sin(angleRad)
-                val endX = cx + (innerRadius + maxLineLength) * cos(angleRad)
-                val endY = cy + (innerRadius + maxLineLength) * sin(angleRad)
-
-                drawLine(
-                    color = Color.White.copy(alpha = 0.08f),
-                    start = Offset(startX, startY),
-                    end = Offset(endX, endY),
-                    strokeWidth = 1.dp.toPx()
-                )
-            }
-
-            // Outline with a fine stroke for crisp boundaries
-            drawPath(
-                path = reusablePath,
-                brush = sweepBrush,
-                style = Stroke(width = 1.5.dp.toPx())
-            )
-
-            // Draw clean background circular mask for the inner circle
-            drawCircle(
-                color = LabBackground,
-                radius = innerRadius
-            )
-
-            // Draw dynamic active tuner border ring
-            val borderColor = if (detectedNote != "None" && Math.abs(centsDeviation) < 5f) {
-                LabAccentGreen
-            } else {
-                LabAccentAmber.copy(alpha = 0.25f)
-            }
-            drawCircle(
-                color = borderColor,
-                radius = innerRadius,
-                style = Stroke(width = 2.dp.toPx())
-            )
-
-            // Draw clean outer circular gauge ring as background for notes
-            drawCircle(
-                color = Color.White.copy(alpha = 0.05f),
-                radius = innerRadius + maxLineLength,
-                style = Stroke(width = 1.dp.toPx())
-            )
-
-            // Draw elegant chromatic note labels around the outer ring
             val radiusText = innerRadius + maxLineLength + 16.dp.toPx()
             val textPaint = android.graphics.Paint().apply {
                 isAntiAlias = true

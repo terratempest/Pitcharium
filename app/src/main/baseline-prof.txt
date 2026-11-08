@@ -1,0 +1,3 @@
+# Ahead-of-time compile Pitcharium's own code. The Compose libraries ship their own rules.
+HSPLcom/pitcharium/**;->**(**)**
+Lcom/pitcharium/**;

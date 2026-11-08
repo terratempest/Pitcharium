@@ -22,6 +22,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -202,11 +205,11 @@ private object InstrumentCatalog {
 internal fun InstrumentTuningScreen(
     viewModel: SpectrogramViewModel,
     detectedFrequency: Float,
-    signalDb: Float,
     a4Reference: Float,
-    isRecording: Boolean,
     modifier: Modifier = Modifier
 ) {
+    // Changes with every analysis result, so it is read only while drawing the rippling string.
+    val signalDb = viewModel.signalDb.collectAsStateWithLifecycle()
     var instrumentIndex by rememberSaveable { mutableStateOf(0) }
     var tuningIndex by rememberSaveable { mutableStateOf(0) }
     var focusedStringIndex by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -228,17 +231,6 @@ internal fun InstrumentTuningScreen(
         ?.takeIf { abs(it.value ?: Float.MAX_VALUE) <= 150f }
         ?.index
     val activeStringIndex = focusedStringIndex ?: automaticStringIndex
-
-    val transition = rememberInfiniteTransition(label = "StringMotion")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 520, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "StringMotionPhase"
-    )
 
     Column(
         modifier = modifier
@@ -304,7 +296,6 @@ internal fun InstrumentTuningScreen(
                     isActive = originalIndex == activeStringIndex && difference != null,
                     isFocused = originalIndex == focusedStringIndex,
                     signalDb = signalDb,
-                    phase = phase,
                     onClick = {
                         focusedStringIndex = if (focusedStringIndex == originalIndex) null else originalIndex
                     }
@@ -395,8 +386,7 @@ private fun PhysicalStringRow(
     centsDifference: Float?,
     isActive: Boolean,
     isFocused: Boolean,
-    signalDb: Float,
-    phase: Float,
+    signalDb: State<Float>,
     onClick: () -> Unit
 ) {
     val absoluteDifference = abs(centsDifference ?: Float.MAX_VALUE)
@@ -419,12 +409,11 @@ private fun PhysicalStringRow(
             if (centsDifference < 0f) strength else -strength
         }
     }
-    val animatedBend by animateFloatAsState(
+    val animatedBend = animateFloatAsState(
         targetValue = bendTarget,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 240f),
         label = "StringBend$physicalStringNumber"
     )
-    val signalScale = ((signalDb + 60f) / 40f).coerceIn(0.25f, 1f)
 
     Row(
         modifier = Modifier
@@ -467,50 +456,17 @@ private fun PhysicalStringRow(
             )
         }
 
-        Canvas(
+        StringLine(
+            isActive = isActive,
+            inTune = inTune,
+            showApex = isActive && centsDifference != null,
+            color = rowColor,
+            bend = animatedBend,
+            signalDb = signalDb,
             modifier = Modifier
                 .weight(1f)
                 .height(40.dp)
-        ) {
-            val centerY = size.height / 2f
-            val strokeWidth = if (inTune) 3.dp.toPx() else 2.dp.toPx()
-            val maximumBend = 12.dp.toPx()
-            val rippleAmplitude = if (isActive && !inTune) 0.65.dp.toPx() * signalScale else 0f
-            val segments = 42
-
-            drawLine(
-                color = Color.White.copy(alpha = 0.05f),
-                start = Offset(0f, centerY),
-                end = Offset(size.width, centerY),
-                strokeWidth = 1.dp.toPx()
-            )
-
-            var previous = Offset(0f, centerY)
-            for (segment in 1..segments) {
-                val fraction = segment / segments.toFloat()
-                val x = size.width * fraction
-                val envelope = sin(PI * fraction).toFloat()
-                val bend = animatedBend * maximumBend * envelope
-                val ripple = sin(phase + fraction * 6f * PI.toFloat()) * rippleAmplitude * envelope
-                val current = Offset(x, centerY + bend + ripple)
-                drawLine(
-                    color = rowColor.copy(alpha = if (isActive) 1f else 0.38f),
-                    start = previous,
-                    end = current,
-                    strokeWidth = strokeWidth
-                )
-                previous = current
-            }
-
-            if (isActive && centsDifference != null) {
-                val apexY = centerY + animatedBend * maximumBend
-                drawCircle(
-                    color = rowColor,
-                    radius = if (inTune) 5.dp.toPx() else 3.dp.toPx(),
-                    center = Offset(size.width / 2f, apexY)
-                )
-            }
-        }
+        )
 
         Column(
             modifier = Modifier.width(76.dp),
@@ -542,6 +498,85 @@ private fun PhysicalStringRow(
         }
     }
 }
+
+/**
+ * One string. Moving values are read inside the draw lambda, so they redraw this canvas without
+ * recomposing the row, and the ripple clock exists only while this string is actually rippling.
+ */
+@Composable
+private fun StringLine(
+    isActive: Boolean,
+    inTune: Boolean,
+    showApex: Boolean,
+    color: Color,
+    bend: State<Float>,
+    signalDb: State<Float>,
+    modifier: Modifier = Modifier
+) {
+    val ripples = isActive && !inTune
+    val phase = if (ripples) rememberRipplePhase() else null
+    val path = remember { Path() }
+
+    Canvas(modifier = modifier) {
+        val centerY = size.height / 2f
+        val strokeWidth = if (inTune) 3.dp.toPx() else 2.dp.toPx()
+        val maximumBend = 12.dp.toPx()
+        val lineColor = color.copy(alpha = if (isActive) 1f else 0.38f)
+        val currentBend = bend.value
+
+        drawLine(
+            color = Color.White.copy(alpha = 0.05f),
+            start = Offset(0f, centerY),
+            end = Offset(size.width, centerY),
+            strokeWidth = 1.dp.toPx()
+        )
+
+        if (phase == null && currentBend == 0f) {
+            drawLine(
+                color = lineColor,
+                start = Offset(0f, centerY),
+                end = Offset(size.width, centerY),
+                strokeWidth = strokeWidth
+            )
+        } else {
+            val currentPhase = phase?.value ?: 0f
+            val signalScale = ((signalDb.value + 60f) / 40f).coerceIn(0.25f, 1f)
+            val rippleAmplitude = if (phase != null) 0.65.dp.toPx() * signalScale else 0f
+            val segments = 42
+            path.rewind()
+            path.moveTo(0f, centerY)
+            for (segment in 1..segments) {
+                val fraction = segment / segments.toFloat()
+                val x = size.width * fraction
+                val envelope = sin(PI * fraction).toFloat()
+                val bendOffset = currentBend * maximumBend * envelope
+                val ripple = sin(currentPhase + fraction * 6f * PI.toFloat()) * rippleAmplitude * envelope
+                path.lineTo(x, centerY + bendOffset + ripple)
+            }
+            drawPath(path = path, color = lineColor, style = Stroke(width = strokeWidth))
+        }
+
+        if (showApex) {
+            drawCircle(
+                color = color,
+                radius = if (inTune) 5.dp.toPx() else 3.dp.toPx(),
+                center = Offset(size.width / 2f, centerY + currentBend * maximumBend)
+            )
+        }
+    }
+}
+
+@Composable
+private fun rememberRipplePhase(): State<Float> =
+    rememberInfiniteTransition(label = "StringMotion").animateFloat(
+        initialValue = 0f,
+        targetValue = (2f * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 520, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "StringMotionPhase"
+    )
 
 internal fun targetFrequency(
     target: InstrumentStringTarget,

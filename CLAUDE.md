@@ -22,9 +22,9 @@ Pitcharium (`com.pitcharium`) is an Android tuner whose audio analysis and Pitch
 | Architecture of the original | `docs/architecture/` |
 
 How the screens are fed:
-- **Spectrogram:** native Vulkan into a SurfaceView. The view stays composed under the other screens because Android did not recreate its surface after it was removed or hidden; `setSpectrogramVisible` pauses drawing instead.
-- **Bottom panel and Instrument Tuner:** `pollReadout()` once per frame reads the tracker's display values.
-- **Radial:** `pollLatestColumn()` reads the newest 384-bin spectrogram column.
+- **Native surface:** one Vulkan SurfaceView stays composed under every screen because Android did not recreate its surface after it was removed or hidden. `setViewMode` selects Spectrogram, Radial or nothing.
+- **Radial:** `RadialScene` draws the ring natively from the newest 384-bin spectrogram column; Compose only draws the text over it, when the values change.
+- **Bottom panel and Instrument Tuner:** a background thread blocks in `waitForReadout` and updates the StateFlows only when the tracker's display values change.
 - The render thread runs for the engine's lifetime, because it also collects analysis results and updates the tracker when no surface is drawn.
 
 ## 3. Sources of truth (read-only)

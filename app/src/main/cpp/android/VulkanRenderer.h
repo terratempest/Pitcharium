@@ -17,6 +17,7 @@ namespace pm {
 struct SpectrogramPlacement {
     float x0, y0, x1, y1;  // pixels
     bool rotated;          // landscape layout (orig 0x7B974)
+    bool visible = true;   // false: another view is drawn, so skip the spectrogram entirely
 };
 
 class VulkanRenderer {

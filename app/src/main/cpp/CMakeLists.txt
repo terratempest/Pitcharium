@@ -44,6 +44,7 @@ add_library(pitcharium SHARED
     android/StrokeFont.cpp
     android/NoteNames.cpp
     android/SpectrogramOverlay.cpp
+    android/RadialScene.cpp
 )
 add_dependencies(pitcharium pitcharium_shaders)
 target_include_directories(pitcharium PRIVATE android ${SHADER_OUT})

@@ -709,7 +709,7 @@ bool VulkanRenderer::drawFrame(SpectrogramHistory& history, const SpectrogramPla
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &begin);
 
-    recordSpectrogramUpload(cmd, frame, history);
+    if (placement.visible) recordSpectrogramUpload(cmd, frame, history);
 
     VkClearValue clear{};
     clear.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -728,7 +728,7 @@ bool VulkanRenderer::drawFrame(SpectrogramHistory& history, const SpectrogramPla
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-    if (textureInitialized_) {
+    if (textureInitialized_ && placement.visible) {
         SpectrogramPushConstants pc{};
         pc.rectNdc[0] = placement.x0 / w * 2.0f - 1.0f;
         pc.rectNdc[1] = placement.y0 / h * 2.0f - 1.0f;

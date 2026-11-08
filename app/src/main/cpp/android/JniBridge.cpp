@@ -1,5 +1,5 @@
 // JNI entry points for com.pitcharium.audio.NativeEngine.
-// Control-rate calls, plus two getters the Compose screens read once per display frame.
+// Control-rate calls, plus a blocking readout wait that returns once per changed result.
 // Nothing runs per sample.
 
 #include <android/native_window_jni.h>
@@ -11,7 +11,6 @@
 #include <string>
 
 #include "Engine.h"
-#include "PitchConstants.h"
 
 namespace {
 
@@ -49,9 +48,8 @@ Java_com_pitcharium_audio_NativeEngine_surfaceResized(JNIEnv*, jobject) {
 }
 
 JNIEXPORT void JNICALL
-Java_com_pitcharium_audio_NativeEngine_setSpectrogramVisible(JNIEnv*, jobject,
-                                                              jboolean visible) {
-    engine().setSpectrogramVisible(visible == JNI_TRUE);
+Java_com_pitcharium_audio_NativeEngine_setViewMode(JNIEnv*, jobject, jint mode, jfloat density) {
+    engine().setViewMode(static_cast<pm::ViewMode>(mode), density);
 }
 
 JNIEXPORT void JNICALL
@@ -79,19 +77,20 @@ Java_com_pitcharium_audio_NativeEngine_setTestToneHz(JNIEnv*, jobject, jfloat hz
     engine().setTestToneHz(hz);
 }
 
-JNIEXPORT void JNICALL
-Java_com_pitcharium_audio_NativeEngine_getReadout(JNIEnv* env, jobject, jfloatArray out) {
-    const pm::EngineReadout r = engine().readout();
+JNIEXPORT jboolean JNICALL
+Java_com_pitcharium_audio_NativeEngine_waitForReadout(JNIEnv* env, jobject, jfloatArray out,
+                                                      jint timeoutMs) {
+    pm::EngineReadout r;
+    if (!engine().waitForReadout(r, timeoutMs)) return JNI_FALSE;
     const jfloat values[7] = {r.hasNote ? 1.0f : 0.0f, static_cast<jfloat>(r.midiNote), r.cents,
                               r.frequencyHz, r.signalDb, r.renderFps, r.renderMs};
     env->SetFloatArrayRegion(out, 0, 7, values);
+    return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
-Java_com_pitcharium_audio_NativeEngine_getLatestColumn(JNIEnv* env, jobject, jfloatArray out) {
-    jfloat column[pm::kPitchClassBins];
-    engine().copyLatestColumn(column);
-    env->SetFloatArrayRegion(out, 0, pm::kPitchClassBins, column);
+Java_com_pitcharium_audio_NativeEngine_cancelReadoutWait(JNIEnv*, jobject) {
+    engine().cancelReadoutWait();
 }
 
 }  // extern "C"
