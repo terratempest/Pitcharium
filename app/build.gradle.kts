@@ -16,8 +16,8 @@ android {
     applicationId = "com.pitcharium"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "0.1.0"
+    versionCode = 2
+    versionName = "0.2.0"
 
     ndk {
       abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -38,12 +38,26 @@ android {
     }
   }
 
+  // Release signing comes from Gradle properties kept outside this repository, normally in
+  // ~/.gradle/gradle.properties. Without them, assembleRelease produces an unsigned APK.
+  val releaseStoreFile = providers.gradleProperty("pitcharium.signing.storeFile").orNull
+  val releaseSigning = releaseStoreFile?.let { path ->
+    signingConfigs.create("release") {
+      storeFile = file(path)
+      storeType = if (path.endsWith(".p12", ignoreCase = true)) "PKCS12" else "JKS"
+      storePassword = providers.gradleProperty("pitcharium.signing.storePassword").get()
+      keyAlias = providers.gradleProperty("pitcharium.signing.keyAlias").get()
+      keyPassword = providers.gradleProperty("pitcharium.signing.keyPassword").get()
+    }
+  }
+
   buildTypes {
     release {
       isCrunchPngs = false
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+      releaseSigning?.let { signingConfig = it }
     }
     // Release-optimized build signed with the debug key, for on-device profiling.
     // Keeps the test-tone intent extra; not for distribution.

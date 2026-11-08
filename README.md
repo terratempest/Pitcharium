@@ -42,6 +42,19 @@ adb -s <device-serial> install -r app/build/outputs/apk/debug/app-debug.apk
 adb -s <device-serial> shell am start -n com.pitcharium/.TunerActivity
 ```
 
+## Release build
+
+Add your signing details to `~/.gradle/gradle.properties`, outside this repository:
+
+```properties
+pitcharium.signing.storeFile=/path/to/release-key.p12
+pitcharium.signing.storePassword=...
+pitcharium.signing.keyAlias=...
+pitcharium.signing.keyPassword=...
+```
+
+Then run `./gradlew :app:assembleRelease`. The APK is `app/build/outputs/apk/release/app-release.apk`. Without those properties the build produces an unsigned APK. Updates only install over an existing copy when signed with the same key.
+
 ## Tests (WSL / Linux)
 
 The analysis core builds on the desktop:

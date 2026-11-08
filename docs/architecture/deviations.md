@@ -16,3 +16,4 @@ Each deviation needs a reason. Anything not listed here follows the original.
 | D10 | A readout band (note, cents, Hz, cents meter) sits above the spectrogram, driven by the original needle view's readout logic (orig 0xBC87C: 250 ms hold, 1−0.01^s smoothing, 2/3-step hysteresis) | User asked for a simple note/cents readout in the first build | implemented |
 | D11 | Debug and profile builds accept an intent extra `testToneHz` that mixes a sine into the mic signal | The emulator mic only delivers silence; needed to see the view working and to profile under steady load | debug/profile only |
 | D12 | The FFT is PFFFT (float, SIMD) instead of the original's Q15 radix-2 | User decision 2026-11-08 | implemented |
+| D13 | Sensitivity defaults to Maximum instead of Normal | User decision 2026-11-08: Normal leaves ordinary mic sound almost black on a fresh install | implemented |

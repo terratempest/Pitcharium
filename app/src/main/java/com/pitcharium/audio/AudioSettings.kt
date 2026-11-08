@@ -4,14 +4,14 @@ import android.content.Context
 
 /**
  * The analysis settings the user can change. Codes and defaults follow the original app's
- * audio settings record (defaults: Gaussian window, sample rate code 1, analysis rate code 2,
- * Normal sensitivity, A = 440 Hz).
+ * audio settings record (Gaussian window, sample rate code 1, analysis rate code 2, A = 440 Hz),
+ * except sensitivity: the original defaults to Normal, which leaves ordinary mic sound almost black.
  */
 data class AudioSettings(
     val windowType: Int = WINDOW_GAUSSIAN,
     val sampleRateCode: Int = 1,
     val analysisRateCode: Int = 2,
-    val sensitivity: Int = SENSITIVITY_NORMAL,
+    val sensitivity: Int = SENSITIVITY_MAXIMUM,
     val calibrationPitchClass: Int = 9,
     val calibrationHz: Float = 440f,
 ) {
