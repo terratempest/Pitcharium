@@ -1,6 +1,6 @@
 # Pitcharium
 
-Android instrument tuner with live chromatic spectrogram and radial visualizations. Kotlin and Jetpack Compose provide the interface; a native C++ engine processes microphone audio on the device. Original goal was to replicate the pitch histogram/waterfall visualization seen on the old Pitchlab Pro app. 
+Android instrument tuner with live chromatic spectrogram and radial visualizations. Kotlin and Jetpack Compose provide the interface; a native C++ engine captures and analyses microphone audio on the device and draws the spectrogram with Vulkan. The analysis and spectrogram are a float port of the old PitchLab Pro app's, checked stage by stage against its original code.
 
 <img width="200" alt="image" src="https://github.com/user-attachments/assets/5b2d820d-1acb-4625-acdb-05550014c3be" />
 <img width="200" alt="image" src="https://github.com/user-attachments/assets/f8fd87a0-8b14-407e-ba04-9781a6343077" />
@@ -11,19 +11,18 @@ Android instrument tuner with live chromatic spectrogram and radial visualizatio
 
 - Live pitch, note, octave, and cents deviation.
 - Spectrogram, radial, and instrument tuning views.
-- Adjustable A4 reference, sample rate, and scrolling speed.
-- Room-noise calibration and optional noise suppression.
+- Adjustable window, sample rate, analysis rate, sensitivity, and calibration.
 - On-device performance display.
 
 Microphone permission is required. The app processes audio locally.
 
 ## Download
 
-Download the signed APK from [GitHub Releases](https://github.com/terratempest/Pitcharium/releases). Android 7.0 or newer is required. Allow installation from your browser or file manager when Android prompts you.
+Download the signed APK from [GitHub Releases](https://github.com/terratempest/Pitcharium/releases). The current source requires Android 8.0 or newer and Vulkan. Allow installation from your browser or file manager when Android prompts you.
 
 ## Build
 
-Requires Android Studio's JDK (17 or newer), Android SDK platform 36.1, and CMake 3.22.1. Gradle uses the included wrapper; install the SDK/NDK components requested by Android Studio or Gradle.
+Requires JDK 17 or newer, Android SDK platform 37.2, NDK 30.0.16248370, and CMake 4.1.2. Gradle uses the included wrapper; install the SDK/NDK components requested by Android Studio or Gradle.
 
 Open this directory in Android Studio and let it create `local.properties`, or set your local SDK path there. This file is ignored by Git.
 
@@ -42,3 +41,14 @@ The application ID is `com.pitcharium`. Install on a selected device with:
 adb -s <device-serial> install -r app/build/outputs/apk/debug/app-debug.apk
 adb -s <device-serial> shell am start -n com.pitcharium/.TunerActivity
 ```
+
+## Tests (WSL / Linux)
+
+The analysis core builds on the desktop:
+
+```bash
+cmake -S native-tests -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-host && (cd build-host && ./pitchcore_tests)
+```
+
+`oracle/` compares every analysis stage with the original app's native code; see [oracle/README.md](oracle/README.md). Project rules are in [CLAUDE.md](CLAUDE.md).
