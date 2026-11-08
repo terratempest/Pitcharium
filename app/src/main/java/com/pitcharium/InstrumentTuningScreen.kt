@@ -203,7 +203,7 @@ internal fun InstrumentTuningScreen(
     viewModel: SpectrogramViewModel,
     detectedFrequency: Float,
     signalDb: Float,
-    a4Reference: Int,
+    a4Reference: Float,
     isRecording: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -239,14 +239,6 @@ internal fun InstrumentTuningScreen(
         ),
         label = "StringMotionPhase"
     )
-
-    LaunchedEffect(isRecording) {
-        while (isActive && isRecording) {
-            withFrameNanos { frameNanos ->
-                viewModel.presenter.advance(frameNanos)
-            }
-        }
-    }
 
     Column(
         modifier = modifier
@@ -553,7 +545,7 @@ private fun PhysicalStringRow(
 
 internal fun targetFrequency(
     target: InstrumentStringTarget,
-    a4Reference: Int
+    a4Reference: Float
 ): Float {
     val midi = targetMidi(target)
     return (a4Reference * Math.pow(2.0, (midi - 69) / 12.0)).toFloat()
@@ -562,9 +554,9 @@ internal fun targetFrequency(
 internal fun centsDifference(
     detectedFrequency: Float,
     target: InstrumentStringTarget,
-    a4Reference: Int
+    a4Reference: Float
 ): Float? {
-    if (!detectedFrequency.isFinite() || detectedFrequency <= 0f || a4Reference <= 0) return null
+    if (!detectedFrequency.isFinite() || detectedFrequency <= 0f || a4Reference <= 0f) return null
     val detectedMidi = 69.0 + 12.0 * (ln(detectedFrequency / a4Reference.toDouble()) / ln(2.0))
     return ((detectedMidi - targetMidi(target)) * 100.0).toFloat()
 }

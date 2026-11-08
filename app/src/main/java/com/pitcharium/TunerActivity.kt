@@ -43,8 +43,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pitcharium.audio.AudioSettings
+import com.pitcharium.audio.NativeEngine
 import com.pitcharium.ui.theme.PitchariumTheme
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -60,6 +62,10 @@ class TunerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "profile") {
+            // adb shell am start -n com.pitcharium/.TunerActivity --ef testToneHz 440
+            NativeEngine.setTestToneHz(intent.getFloatExtra("testToneHz", 0f))
+        }
         enableEdgeToEdge()
         setContent {
             PitchariumTheme {
@@ -78,6 +84,16 @@ class TunerActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.setForeground(true)
+    }
+
+    override fun onPause() {
+        viewModel.setForeground(false)
+        super.onPause()
+    }
 }
 
 @Composable
@@ -88,18 +104,13 @@ private fun PitchariumRoot(
 ) {
     val permissionGranted by viewModel.permissionGranted.collectAsStateWithLifecycle()
     val isRecording by viewModel.isRecording.collectAsStateWithLifecycle()
-    val sampleRate by viewModel.sampleRate.collectAsStateWithLifecycle()
-    val step by viewModel.step.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val a4Reference by viewModel.a4Reference.collectAsStateWithLifecycle()
-    val scrollSpeed by viewModel.scrollSpeed.collectAsStateWithLifecycle()
-    val useMultithreading by viewModel.useMultithreading.collectAsStateWithLifecycle()
     val detectedNote by viewModel.detectedNote.collectAsStateWithLifecycle()
     val centsDeviation by viewModel.centsDeviation.collectAsStateWithLifecycle()
     val signalDb by viewModel.signalDb.collectAsStateWithLifecycle()
     val detectedFrequency by viewModel.detectedFrequency.collectAsStateWithLifecycle()
     val detectedOctave by viewModel.detectedOctave.collectAsStateWithLifecycle()
-    val noiseCancellationState by viewModel.noiseCancellationState.collectAsStateWithLifecycle()
-    val noiseCalibrationProgress by viewModel.noiseCalibrationProgress.collectAsStateWithLifecycle()
 
     var screenIndex by rememberSaveable { mutableStateOf(0) }
     var totalDrag by remember { mutableFloatStateOf(0f) }
@@ -126,11 +137,9 @@ private fun PitchariumRoot(
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(permissionGranted) {
-        repeat(20) {
-            viewModel.startRecording()
-            if (viewModel.isRecording.value) return@LaunchedEffect
-            delay(100)
+    LaunchedEffect(isRecording) {
+        while (isActive && isRecording) {
+            withFrameNanos { viewModel.pollReadout() }
         }
     }
 
@@ -140,18 +149,10 @@ private fun PitchariumRoot(
         drawerContent = {
             EngineSettingsDrawer(
                 isRecording = isRecording,
-                sampleRate = sampleRate,
-                step = step,
-                a4Reference = a4Reference,
-                scrollSpeed = scrollSpeed,
-                useMultithreading = useMultithreading,
+                settings = settings,
                 showPerformanceOverlay = showPerformanceOverlay,
                 onToggleRecording = viewModel::toggleRecording,
-                onSampleRateChange = viewModel::updateSampleRate,
-                onStepChange = viewModel::updateStep,
-                onA4Change = viewModel::updateA4Reference,
-                onScrollSpeedChange = viewModel::updateScrollSpeed,
-                onUseMultithreadingChange = viewModel::updateMultithreading,
+                onSettingsChange = viewModel::updateSettings,
                 onPerformanceOverlayChange = { showPerformanceOverlay = it }
             )
         }
@@ -183,13 +184,10 @@ private fun PitchariumRoot(
                         )
                     }
             ) {
+                SpectrogramVisualizer(visible = currentScreen == TunerScreenMode.SPECTROGRAM)
+
                 when (currentScreen) {
-                    TunerScreenMode.SPECTROGRAM -> SpectrogramVisualizer(
-                        viewModel = viewModel,
-                        isRecording = isRecording,
-                        detectedNote = detectedNote,
-                        scrollSpeed = scrollSpeed
-                    )
+                    TunerScreenMode.SPECTROGRAM -> Unit
 
                     TunerScreenMode.RADIAL -> RadialVisualizer(
                         viewModel = viewModel,
@@ -211,18 +209,13 @@ private fun PitchariumRoot(
                 if (showPerformanceOverlay) {
                     PerformanceSummaryOverlay(
                         window = window,
+                        viewModel = viewModel,
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(16.dp)
                     )
                 }
 
-                if (noiseCancellationState == NoiseCancellationState.CALIBRATING) {
-                    NoiseCalibrationOverlay(
-                        progress = noiseCalibrationProgress,
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                }
             }
 
             ScreenAwareTuningPanel(
@@ -232,8 +225,6 @@ private fun PitchariumRoot(
                 isRecording = isRecording,
                 detectedFrequency = detectedFrequency,
                 detectedOctave = detectedOctave,
-                noiseCancellationState = noiseCancellationState,
-                onToggleNoiseCancellation = viewModel::toggleNoiseCancellation,
                 onOpenSettings = { scope.launch { drawerState.open() } }
             )
         }
@@ -307,18 +298,10 @@ private fun MicrophonePermissionScreen(
 @Composable
 private fun EngineSettingsDrawer(
     isRecording: Boolean,
-    sampleRate: Int,
-    step: Int,
-    a4Reference: Int,
-    scrollSpeed: Float,
-    useMultithreading: Boolean,
+    settings: AudioSettings,
     showPerformanceOverlay: Boolean,
     onToggleRecording: () -> Unit,
-    onSampleRateChange: (Int) -> Unit,
-    onStepChange: (Int) -> Unit,
-    onA4Change: (Int) -> Unit,
-    onScrollSpeedChange: (Float) -> Unit,
-    onUseMultithreadingChange: (Boolean) -> Unit,
+    onSettingsChange: (AudioSettings) -> Unit,
     onPerformanceOverlayChange: (Boolean) -> Unit
 ) {
     ModalDrawerSheet(
@@ -380,7 +363,7 @@ private fun EngineSettingsDrawer(
                         fontFamily = FontFamily.Monospace
                     )
                     Text(
-                        text = "${String.format("%.1f", sampleRate / 1000f)} kHz rate",
+                        text = "${String.format("%.1f", AudioSettings.SAMPLE_RATE_HZ[settings.sampleRateCode] / 1000f)} kHz rate",
                         color = LabTextSecondary,
                         fontSize = 12.sp
                     )
@@ -397,18 +380,7 @@ private fun EngineSettingsDrawer(
                 }
             }
 
-            ControlsBoard(
-                sampleRate = sampleRate,
-                step = step,
-                a4Reference = a4Reference,
-                scrollSpeed = scrollSpeed,
-                useMultithreading = useMultithreading,
-                onSampleRateChange = onSampleRateChange,
-                onStepChange = onStepChange,
-                onA4Change = onA4Change,
-                onScrollSpeedChange = onScrollSpeedChange,
-                onUseMultithreadingChange = onUseMultithreadingChange
-            )
+            ControlsBoard(settings = settings, onChange = onSettingsChange)
 
             Row(
                 modifier = Modifier
@@ -448,9 +420,12 @@ private fun EngineSettingsDrawer(
 @Composable
 private fun PerformanceSummaryOverlay(
     window: Window,
+    viewModel: SpectrogramViewModel,
     modifier: Modifier = Modifier
 ) {
     val snapshot by rememberPerformanceSnapshot(window)
+    val renderFps by viewModel.renderFps.collectAsStateWithLifecycle()
+    val renderMs by viewModel.renderMs.collectAsStateWithLifecycle()
     Card(
         modifier = modifier
             .width(220.dp)
@@ -472,6 +447,8 @@ private fun PerformanceSummaryOverlay(
             fun metric(value: Double?, suffix: String = "", approximate: Boolean = false) =
                 value?.let { (if (approximate) "≈" else "") + "%.1f".format(it) + suffix } ?: "—"
             val rows = listOf(
+                "Render FPS" to metric(renderFps.toDouble().takeIf { it > 0.0 }),
+                "Render CPU" to metric(renderMs.toDouble().takeIf { it > 0.0 }, " ms"),
                 "UI FPS" to metric(snapshot.fps, approximate = snapshot.approximateFrames),
                 "Slow frames" to metric(snapshot.slowPercent, "%",
                     snapshot.approximateFrames || snapshot.estimatedSlowFrames),
@@ -496,102 +473,6 @@ private fun PerformanceSummaryOverlay(
 }
 
 @Composable
-private fun NoiseCalibrationOverlay(
-    progress: Float,
-    modifier: Modifier = Modifier
-) {
-    val safeProgress = progress.coerceIn(0f, 1f)
-    Card(
-        modifier = modifier
-            .width(270.dp)
-            .border(1.dp, LabAccentAmber.copy(alpha = 0.5f), RoundedCornerShape(16.dp)),
-        colors = CardDefaults.cardColors(containerColor = Color.Black.copy(alpha = 0.9f)),
-        shape = RoundedCornerShape(16.dp)
-    ) {
-        Column(
-            modifier = Modifier.padding(20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "CALIBRATING ROOM NOISE",
-                color = LabAccentAmber,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp,
-                textAlign = TextAlign.Center
-            )
-            Text(
-                text = "Keep the room quiet for a few seconds.",
-                color = LabTextPrimary,
-                style = MaterialTheme.typography.bodySmall,
-                textAlign = TextAlign.Center
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(4.dp)
-                    .background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(50))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(safeProgress)
-                        .fillMaxHeight()
-                        .background(LabAccentAmber, RoundedCornerShape(50))
-                )
-            }
-            Text(
-                text = "${(safeProgress * 100f).toInt()}%",
-                color = LabTextSecondary,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp
-            )
-        }
-    }
-}
-
-@Composable
-private fun NoiseCancellationButton(
-    state: NoiseCancellationState,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val tint = when (state) {
-        NoiseCancellationState.OFF -> LabTextSecondary
-        NoiseCancellationState.CALIBRATING -> LabAccentAmber
-        NoiseCancellationState.ACTIVE -> LabAccentGreen
-    }
-    val description = when (state) {
-        NoiseCancellationState.OFF -> "Calibrate room noise cancellation"
-        NoiseCancellationState.CALIBRATING -> "Cancel room noise calibration"
-        NoiseCancellationState.ACTIVE -> "Disable noise cancellation"
-    }
-
-    IconButton(
-        onClick = onClick,
-        modifier = modifier
-            .size(24.dp)
-            .semantics { contentDescription = description }
-            .testTag("noise_cancellation_button")
-    ) {
-        Canvas(modifier = Modifier.size(18.dp)) {
-            val heights = floatArrayOf(0.35f, 0.7f, 1f, 0.7f, 0.35f)
-            heights.forEachIndexed { index, heightFraction ->
-                val x = size.width * (index + 1f) / (heights.size + 1f)
-                val halfHeight = size.height * heightFraction * 0.38f
-                drawLine(
-                    color = tint,
-                    start = Offset(x, size.height / 2f - halfHeight),
-                    end = Offset(x, size.height / 2f + halfHeight),
-                    strokeWidth = 2.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun ScreenAwareTuningPanel(
     screenTitle: String,
     detectedNote: String,
@@ -599,8 +480,6 @@ private fun ScreenAwareTuningPanel(
     isRecording: Boolean,
     detectedFrequency: Float,
     detectedOctave: Int,
-    noiseCancellationState: NoiseCancellationState,
-    onToggleNoiseCancellation: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -647,10 +526,6 @@ private fun ScreenAwareTuningPanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    NoiseCancellationButton(
-                        state = noiseCancellationState,
-                        onClick = onToggleNoiseCancellation
-                    )
                     IconButton(
                         onClick = onOpenSettings,
                         modifier = Modifier

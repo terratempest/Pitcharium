@@ -1,11 +1,14 @@
 package com.pitcharium
 
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import androidx.compose.ui.platform.testTag
-
-import android.graphics.BitmapShader
-import android.graphics.Matrix
-import android.graphics.Paint
-import android.graphics.Shader
+import androidx.compose.ui.viewinterop.AndroidView
+import com.pitcharium.audio.AudioSettings
+import com.pitcharium.audio.NativeEngine
+import java.util.Locale
+import kotlin.math.floor
+import kotlin.math.roundToInt
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -55,153 +58,61 @@ val LabGridDashed = Color(0x0DFFFFFF) // White/5 border equivalent
 val LabTextPrimary = Color(0xFFE2E2E6) // Bright text for dark theme
 val LabTextSecondary = Color(0xFF8E9299) // Soft muted labels
 
+private fun hsvColor(hue: Float, saturation: Float, value: Float): FloatArray {
+    fun channel(n: Float): Float {
+        val k = (n + hue * 6f) % 6f
+        return value - value * saturation * minOf(k, 4f - k).coerceIn(0f, 1f)
+    }
+    return floatArrayOf(channel(5f), channel(3f), channel(1f))
+}
+
+/** One colour per spectrogram row, the same palette the Vulkan spectrogram shader uses. */
 private val fullPaletteColors: List<Color> by lazy {
-    val baseColors = arrayOf(
-        floatArrayOf(178f, 255f, 102f), // 0
-        floatArrayOf(102f, 255f, 102f), // 1
-        floatArrayOf(102f, 255f, 178f), // 2
-        floatArrayOf(102f, 255f, 255f), // 3
-        floatArrayOf(102f, 179f, 255f), // 4
-        floatArrayOf(102f, 102f, 255f), // 5
-        floatArrayOf(178f, 102f, 255f), // 6
-        floatArrayOf(255f, 102f, 255f), // 7
-        floatArrayOf(255f, 102f, 178f), // 8
-        floatArrayOf(255f, 102f, 102f), // 9
-        floatArrayOf(255f, 178f, 102f), // 10
-        floatArrayOf(255f, 255f, 102f)  // 11
-    )
-
-    List(192) { row ->
-        var phase = row.toFloat() / 16.0f - 0.5f
-        while (phase < 0.0f) phase += 12.0f
-        while (phase >= 12.0f) phase -= 12.0f
-        val base = kotlin.math.floor(phase.toDouble()).toInt()
-        val next = (base + 1) % 12
+    fun entry(index: Int) = hsvColor(((index + 3) % 12) / 12f, 0.7f, 1f)
+    List(NativeEngine.COLUMN_SIZE) { row ->
+        val phase = (row / 32f - 0.5f + 12f) % 12f
+        val base = floor(phase).toInt()
         val fraction = phase - base
-
-        val r = baseColors[base][0] + 1.0f + fraction * (baseColors[next][0] - baseColors[base][0])
-        val g = baseColors[base][1] + 1.0f + fraction * (baseColors[next][1] - baseColors[base][1])
-        val b = baseColors[base][2] + 1.0f + fraction * (baseColors[next][2] - baseColors[base][2])
-
+        val low = entry(base)
+        val high = entry((base + 1) % 12)
         Color(
-            red = (r / 255.0f).coerceIn(0f, 1f),
-            green = (g / 255.0f).coerceIn(0f, 1f),
-            blue = (b / 255.0f).coerceIn(0f, 1f),
-            alpha = 1.0f
+            red = low[0] + fraction * (high[0] - low[0]),
+            green = low[1] + fraction * (high[1] - low[1]),
+            blue = low[2] + fraction * (high[2] - low[2]),
         )
     }
 }
 
+/**
+ * The SurfaceView the native Vulkan renderer draws the Pitch Spectrogram into. It stays composed
+ * under the other screens, because Android did not recreate its surface after it was removed or
+ * hidden. While another screen covers it, native drawing is paused.
+ */
 @Composable
-fun SpectrogramVisualizer(
-    viewModel: SpectrogramViewModel,
-    isRecording: Boolean,
-    detectedNote: String,
-    scrollSpeed: Float,
-    modifier: Modifier = Modifier
-) {
-    val presenter = viewModel.presenter
-    val shader = remember { BitmapShader(presenter.bitmap, Shader.TileMode.REPEAT, Shader.TileMode.CLAMP) }
-    val shaderMatrix = remember { Matrix() }
-    val shaderPaint = remember {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            isFilterBitmap = true
-            this.shader = shader
-        }
-    }
-    var sourceStart by remember { mutableFloatStateOf(presenter.sourceStart) }
-    var redraw by remember { mutableIntStateOf(0) }
+fun SpectrogramVisualizer(visible: Boolean, modifier: Modifier = Modifier) {
+    AndroidView(
+        modifier = modifier.fillMaxSize(),
+        factory = { context ->
+            SurfaceView(context).apply {
+                holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {
+                        NativeEngine.setSurface(holder.surface)
+                    }
 
-    LaunchedEffect(scrollSpeed) {
-        sourceStart = presenter.sourceStart
-        redraw++
-    }
+                    override fun surfaceChanged(
+                        holder: SurfaceHolder, format: Int, width: Int, height: Int,
+                    ) {
+                        NativeEngine.surfaceResized()
+                    }
 
-    LaunchedEffect(isRecording) {
-        while (isActive && isRecording) {
-            withFrameNanos { frameNanos ->
-                if (presenter.advance(frameNanos)) {
-                    sourceStart = presenter.sourceStart
-                    redraw++
-                }
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        NativeEngine.setSurface(null)
+                    }
+                })
             }
-        }
-        sourceStart = presenter.sourceStart
-        redraw++
-    }
-
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(LabSurface)
-    ) {
-        // Draw Spectrogram Canvas - NO Rounded Corner Shape, NO border
-        Canvas(
-            modifier = Modifier.fillMaxSize()
-        ) {
-            redraw
-            val scaleX = size.width / presenter.visibleColumns
-            val scaleY = size.height / 193f
-            shaderMatrix.reset()
-            shaderMatrix.setScale(scaleX, -scaleY)
-            shaderMatrix.postTranslate(-sourceStart * scaleX, size.height)
-            shader.setLocalMatrix(shaderMatrix)
-            drawIntoCanvas { canvas ->
-                canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, shaderPaint)
-            }
-
-            // Draw horizontal chromatic grid lines centered with the physical space on the y axis where the notes are
-            val rowHeight = size.height / 12f
-
-            for (i in 0..11) {
-                val y = rowHeight * (i + 0.5f)
-                drawLine(
-                        color = Color.Black.copy(alpha = 0.8f),
-                        start = Offset(0f, y),
-                        end = Offset(size.width, y),
-                        strokeWidth = 3.dp.toPx()
-                    )
-                    drawLine(
-                        color = Color.White.copy(alpha = 0.75f),
-                    start = Offset(0f, y),
-                    end = Offset(size.width, y),
-                    strokeWidth = 1.dp.toPx()
-                )
-            }
-        }
-
-        // Note Name overlay sidebar on the Left side matching the HTML style
-        Column(
-            modifier = Modifier
-                .fillMaxHeight()
-                .width(36.dp)
-                .align(Alignment.CenterStart)
-                    .background(Color.Black.copy(alpha = 0.85f)),
-            verticalArrangement = Arrangement.SpaceAround,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            // Render from top down (B down to C)
-            val reversedNotes = viewModel.noteNames.reversed()
-            reversedNotes.forEach { note ->
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val isActive = note == detectedNote
-                    Text(
-                        text = note,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
-                            color = if (isActive) LabAccentAmber else Color.White,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp
-                    )
-                }
-            }
-        }
-    }
+        },
+        update = { NativeEngine.setSpectrogramVisible(visible) },
+    )
 }
 
 internal fun smoothRadialBrightness(current: Float, target: Float, deltaSeconds: Float): Float {
@@ -215,9 +126,6 @@ internal fun smoothRadialBrightness(current: Float, target: Float, deltaSeconds:
     return current + difference * amount
 }
 
-private fun colorBrightness(color: Int): Float =
-    maxOf((color shr 16) and 0xFF, (color shr 8) and 0xFF, color and 0xFF) / 255f
-
 @Composable
 fun RadialVisualizer(
     viewModel: SpectrogramViewModel,
@@ -227,25 +135,25 @@ fun RadialVisualizer(
     detectedOctave: Int,
     modifier: Modifier = Modifier
 ) {
-    val presenter = viewModel.presenter
+    val column = viewModel.latestColumn
     var redraw by remember { mutableIntStateOf(0) }
-    val displayedBrightness = remember { FloatArray(192) }
+    val displayedBrightness = remember { FloatArray(NativeEngine.COLUMN_SIZE) }
 
     LaunchedEffect(isRecording) {
         var lastFrameNanos = 0L
         var initialized = false
         while (isActive && isRecording) {
             withFrameNanos { frameNanos ->
-                presenter.advance(frameNanos)
+                viewModel.pollLatestColumn()
                 val deltaSeconds = if (lastFrameNanos == 0L) 0f else {
                     ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceAtMost(0.05f)
                 }
                 lastFrameNanos = frameNanos
 
                 for (i in displayedBrightness.indices) {
-                    val target = colorBrightness(presenter.latestColumn[(i - 1 + displayedBrightness.size) % displayedBrightness.size]) * 0.25f +
-                        colorBrightness(presenter.latestColumn[i]) * 0.5f +
-                        colorBrightness(presenter.latestColumn[(i + 1) % displayedBrightness.size]) * 0.25f
+                    val target = column[(i - 1 + column.size) % column.size] * 0.25f +
+                        column[i] * 0.5f +
+                        column[(i + 1) % column.size] * 0.25f
                     displayedBrightness[i] = if (initialized) {
                         smoothRadialBrightness(displayedBrightness[i], target, deltaSeconds)
                     } else {
@@ -307,9 +215,9 @@ fun RadialVisualizer(
             }
             reusablePath.close()
 
-            // Shift colors by 48 bins (90 degrees) to align with starting top offset (-PI/2)
+            // Shift colors by 96 bins (90 degrees) to align with starting top offset (-PI/2)
             val colors = List(N) { i ->
-                fullPaletteColors[(i + 48) % N]
+                fullPaletteColors[(i + 96) % N]
             }
             val sweepBrush = Brush.sweepGradient(colors = colors, center = Offset(cx, cy))
 
@@ -321,7 +229,7 @@ fun RadialVisualizer(
 
             // Draw subtle spoke reference lines for each of the 12 semitones
             for (s in 0 until 12) {
-                val bin = 8 + s * 16
+                val bin = 16 + s * 32
                 val angleRad = (bin * 2 * Math.PI / N - Math.PI / 2).toFloat()
                 val startX = cx + innerRadius * cos(angleRad)
                 val startY = cy + innerRadius * sin(angleRad)
@@ -445,375 +353,86 @@ fun RadialVisualizer(
     }
 }
 
+/** The original app's analysis settings. */
 @Composable
 fun ControlsBoard(
-    sampleRate: Int,
-    step: Int,
-    a4Reference: Int,
-    scrollSpeed: Float,
-    useMultithreading: Boolean,
-    onSampleRateChange: (Int) -> Unit,
-    onStepChange: (Int) -> Unit,
-    onA4Change: (Int) -> Unit,
-    onScrollSpeedChange: (Float) -> Unit,
-    onUseMultithreadingChange: (Boolean) -> Unit,
+    settings: AudioSettings,
+    onChange: (AudioSettings) -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    var sampleRateExpanded by remember { mutableStateOf(false) }
-    var stepExpanded by remember { mutableStateOf(false) }
-    var speedExpanded by remember { mutableStateOf(false) }
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        ChoiceRow(
+            title = "Window",
+            hint = "Hanning: better frequency resolution. Gaussian: better time resolution.",
+            labels = listOf("Hanning", "Gaussian"),
+            selected = settings.windowType,
+        ) { onChange(settings.copy(windowType = it)) }
+        ChoiceRow(
+            title = "Sample rate",
+            hint = AudioSettings.SAMPLE_RATE_HZ.joinToString(" / ") { "$it Hz" },
+            labels = listOf("Low", "Medium", "High"),
+            selected = settings.sampleRateCode,
+        ) { onChange(settings.copy(sampleRateCode = it)) }
+        ChoiceRow(
+            title = "Analysis rate",
+            hint = "How often the pitch is analysed; also the spectrogram scroll speed.",
+            labels = listOf("Low", "Medium", "High"),
+            selected = settings.analysisRateCode,
+        ) { onChange(settings.copy(analysisRateCode = it)) }
+        ChoiceRow(
+            title = "Sensitivity",
+            hint = "Maximum shows quiet sounds in the spectrogram at full brightness.",
+            labels = listOf("Normal", "Maximum"),
+            selected = settings.sensitivity,
+        ) { onChange(settings.copy(sensitivity = it)) }
+        CalibrationRow(settings, onChange)
+    }
+}
 
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, Color.White.copy(alpha = 0.05f), RoundedCornerShape(24.dp)),
-        colors = CardDefaults.cardColors(containerColor = LabBottomPanel),
-        shape = RoundedCornerShape(24.dp)
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+@Composable
+private fun ChoiceRow(
+    title: String,
+    hint: String,
+    labels: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, color = LabTextPrimary, fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            labels.forEachIndexed { index, label ->
+                FilterChip(
+                    selected = index == selected,
+                    onClick = { onSelect(index) },
+                    label = { Text(label, fontSize = 12.sp) },
+                )
+            }
+        }
+        Text(hint, color = LabTextSecondary, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun CalibrationRow(settings: AudioSettings, onChange: (AudioSettings) -> Unit) {
+    fun withHz(hz: Float) =
+        settings.copy(calibrationHz = (hz.coerceIn(20f, 2000f) * 2f).roundToInt() / 2f)
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Calibration", color = LabTextPrimary, fontWeight = FontWeight.Bold)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(
-                text = "DSP ENGINE OPTIMIZATION",
-                style = MaterialTheme.typography.labelSmall,
-                color = LabTextSecondary,
-                fontFamily = FontFamily.Monospace,
-                letterSpacing = 1.sp
-            )
-
-            // Pipelined Multithreading Option
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "PIPELINED MULTITHREADING",
-                    fontSize = 10.sp,
-                    color = LabTextSecondary,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(LabCardBg)
-                        .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(8.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(
-                            text = "Multi-core Pipelining",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = LabTextPrimary,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Text(
-                            text = "Parallelizes Gaussian FFT, Derivative FFT & rendering across CPU cores for zero UI latency",
-                            fontSize = 10.sp,
-                            color = LabTextSecondary,
-                            lineHeight = 13.sp
-                        )
-                    }
-                    Switch(
-                        checked = useMultithreading,
-                        onCheckedChange = onUseMultithreadingChange,
-                        modifier = Modifier.testTag("multithreading_switch"),
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = LabButtonText,
-                            checkedTrackColor = LabAccentAmber,
-                            uncheckedThumbColor = LabTextSecondary,
-                            uncheckedTrackColor = LabSurface
-                        )
-                    )
-                }
-            }
-
-            // Configuration Options (Sample Rate and Overlap Step Side by Side)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // Sample Rate Selector
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "SAMPLE RATE",
-                        fontSize = 10.sp,
-                        color = LabTextSecondary,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(44.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(LabCardBg)
-                                .border(
-                                    width = 1.dp,
-                                    color = Color.White.copy(alpha = 0.15f),
-                                    shape = RoundedCornerShape(8.dp)
-                                )
-                                .clickable { sampleRateExpanded = true },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = when (sampleRate) {
-                                        8000 -> "8.0 kHz"
-                                        11025 -> "11.02 kHz"
-                                        22050 -> "22.05 kHz"
-                                        else -> "44.10 kHz"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = LabTextPrimary,
-                                    fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = "v",
-                                    color = LabAccentAmber,
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-
-                        DropdownMenu(
-                            expanded = sampleRateExpanded,
-                            onDismissRequest = { sampleRateExpanded = false },
-                            modifier = Modifier
-                                .background(LabCardBg)
-                                .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(8.dp))
-                        ) {
-                            val rates = listOf(8000, 11025, 22050, 44100)
-                            rates.forEach { rate ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = when (rate) {
-                                                8000 -> "8.0 kHz"
-                                                11025 -> "11.02 kHz"
-                                                22050 -> "22.05 kHz"
-                                                else -> "44.10 kHz"
-                                            },
-                                            fontFamily = FontFamily.Monospace,
-                                            color = if (rate == sampleRate) LabAccentAmber else LabTextPrimary
-                                        )
-                                    },
-                                    onClick = {
-                                        onSampleRateChange(rate)
-                                        sampleRateExpanded = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Step Overlap Selector
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "OVERLAP STEP",
-                        fontSize = 10.sp,
-                        color = LabTextSecondary,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(44.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(LabCardBg)
-                                .border(
-                                    width = 1.dp,
-                                    color = Color.White.copy(alpha = 0.15f),
-                                    shape = RoundedCornerShape(8.dp)
-                                )
-                                .clickable { stepExpanded = true },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = when (step) {
-                                        4 -> "4x (75%)"
-                                        8 -> "8x (87.5%)"
-                                        else -> "16x (93.7%)"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = LabTextPrimary,
-                                    fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = "v",
-                                    color = LabAccentAmber,
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-
-                        DropdownMenu(
-                            expanded = stepExpanded,
-                            onDismissRequest = { stepExpanded = false },
-                            modifier = Modifier
-                                .background(LabCardBg)
-                                .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(8.dp))
-                        ) {
-                            val steps = listOf(4, 8, 16)
-                            steps.forEach { item ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = when (item) {
-                                                4 -> "4x (75%)"
-                                                8 -> "8x (87.5%)"
-                                                else -> "16x (93.7%)"
-                                            },
-                                            fontFamily = FontFamily.Monospace,
-                                            color = if (item == step) LabAccentAmber else LabTextPrimary
-                                        )
-                                    },
-                                    onClick = {
-                                        onStepChange(item)
-                                        stepExpanded = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "SCROLL SPEED",
-                    fontSize = 10.sp,
-                    color = LabTextSecondary,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
-                )
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(LabCardBg)
-                            .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(8.dp))
-                            .clickable { speedExpanded = true },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "${scrollSpeed}x",
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            color = LabTextPrimary
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = speedExpanded,
-                        onDismissRequest = { speedExpanded = false },
-                        modifier = Modifier.background(LabCardBg)
-                    ) {
-                        listOf(0.5f, 1f, 2f).forEach { item ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = "${item}x",
-                                        fontFamily = FontFamily.Monospace,
-                                        color = if (item == scrollSpeed) LabAccentAmber else LabTextPrimary
-                                    )
-                                },
-                                onClick = {
-                                    onScrollSpeedChange(item)
-                                    speedExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Input field for A4 Calibration with custom design
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "A4 TUNING FREQUENCY (Hz)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = LabTextSecondary,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
-                )
-
-                var textValue by remember(a4Reference) { mutableStateOf(a4Reference.toString()) }
-
-                OutlinedTextField(
-                    value = textValue,
-                    onValueChange = { newValue ->
-                        val filtered = newValue.filter { it.isDigit() }
-                        if (filtered.length <= 4) {
-                            textValue = filtered
-                            val parsed = filtered.toIntOrNull()
-                            if (parsed != null && parsed in 400..500) {
-                                onA4Change(parsed)
-                            }
-                        }
-                    },
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                        fontFamily = FontFamily.Monospace,
-                        color = LabTextPrimary
-                    ),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = LabAccentAmber,
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.15f),
-                        cursorColor = LabAccentAmber,
-                        focusedContainerColor = LabCardBg,
-                        unfocusedContainerColor = LabCardBg
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    placeholder = {
-                        Text(
-                            text = "440",
-                            color = LabTextSecondary.copy(alpha = 0.5f),
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                )
-
-                Text(
-                    text = "Enter calibration frequency (typical range: 415 - 466 Hz).",
-                    fontSize = 11.sp,
-                    color = LabTextSecondary,
-                    lineHeight = 15.sp
-                )
-            }
+            TextButton(onClick = {
+                onChange(settings.copy(calibrationPitchClass = (settings.calibrationPitchClass + 11) % 12))
+            }) { Text("<") }
+            Text(AudioSettings.PITCH_CLASS_NAMES[settings.calibrationPitchClass], color = LabTextPrimary)
+            TextButton(onClick = {
+                onChange(settings.copy(calibrationPitchClass = (settings.calibrationPitchClass + 1) % 12))
+            }) { Text(">") }
+            TextButton(onClick = { onChange(withHz(settings.calibrationHz - 0.5f)) }) { Text("-") }
+            Text(String.format(Locale.US, "%.1f Hz", settings.calibrationHz), color = LabTextPrimary)
+            TextButton(onClick = { onChange(withHz(settings.calibrationHz + 0.5f)) }) { Text("+") }
         }
     }
 }
